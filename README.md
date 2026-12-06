@@ -1,5 +1,15 @@
 # RetailIQ AI
 
+
+### Live Project Demo
+
+🌐 **Live Website:** https://retailiq-intelligence.streamlit.app
+
+💻 **GitHub:** https://github.com/nenavathlaluprasad31/RetailIQ-AI
+
+**Technology Stack:** Python | PostgreSQL | Snowflake | Machine Learning | Streamlit | Power BI
+
+
 **Retail decision intelligence | Data engineering · BI · Machine learning**
 
 RetailIQ AI is an end-to-end retail analytics portfolio project that transforms historical transaction data into business intelligence, customer insights and predictive analytics through a Streamlit workspace. It combines an ETL pipeline, a PostgreSQL dimensional warehouse, SQL analysis and explainable machine learning.
