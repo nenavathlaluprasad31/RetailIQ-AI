@@ -112,3 +112,18 @@ Chen, D. (2012). *Online Retail II* [Dataset]. UCI Machine Learning Repository. 
 ## Author
 
 **N. Lalu Prasad** — M.Tech Data Science portfolio project.
+
+
+
+## Power BI — Executive Intelligence Dashboard
+
+RetailIQ AI includes a professional three-page Power BI dashboard using historical Snowflake analytics snapshots.
+
+### 01. Executive Overview
+![Executive Overview](docs/screenshots/01_executive_overview.png)
+
+### 02. Customer Insights
+![Customer Insights](docs/screenshots/02_customer_insights.png)
+
+### 03. Data & Methodology
+![Data and Methodology](docs/screenshots/03_data_methodology.png)
