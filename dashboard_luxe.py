@@ -314,6 +314,7 @@ with st.sidebar:
             backend = st.radio('Data source', ['Local Parquet', 'PostgreSQL'])
         if st.button('Refresh data', use_container_width=True):
             st.cache_data.clear()
+            st.cache_resource.clear()
     name = escape(current_user['name'])
     account_label = 'Recruiter demo' if current_user['guest'] else 'Signed-in account'
     initial = escape(current_user['name'][:1].upper())
@@ -428,14 +429,38 @@ button:focus-visible {outline:2px solid var(--accent)!important;outline-offset:2
 .kpi,[data-testid="stMetric"],[data-testid="stPlotlyChart"],.decision-panel,.module-card {box-shadow:0 4px 17px #0b273509;}
 </style>''', unsafe_allow_html=True)
 
-@st.cache_data
+# Keep one compact, shared, read-only transaction snapshot in memory.
+# IMPORTANT: Do not mutate the returned DataFrame in-place elsewhere in this app.
+def normalize_data(frame):
+    # Arrow-backed strings avoid the large Python-object overhead on 1M+ rows.
+    for col in ['invoice', 'stock_code', 'description', 'country', 'customer_id']:
+        frame[col] = frame[col].astype('string[pyarrow]').str.strip().replace('', pd.NA)
+    frame['customer_id'] = frame['customer_id'].str.replace(r'\\.0$', '', regex=True)
+    for col in ['quantity', 'unit_price', 'line_amount']:
+        frame[col] = pd.to_numeric(frame[col], errors='coerce')
+    if not pd.api.types.is_bool_dtype(frame['is_return']):
+        frame['is_return'] = frame['is_return'].astype('string[pyarrow]').str.strip().str.lower().isin(
+            ['true', '1', '1.0', 'yes', 't']
+        )
+    frame['is_return'] = frame['is_return'].fillna(False).astype(bool)
+    # Resampling and date filters need an ordinary datetime64 index/series.
+    frame['invoice_date'] = pd.to_datetime(frame['invoice_date'], errors='coerce').astype('datetime64[ns]')
+    if frame['invoice_date'].isna().any() or frame['line_amount'].isna().any():
+        frame = frame.dropna(subset=['invoice_date', 'line_amount'])
+    return frame
+
+
+@st.cache_resource(show_spinner='Loading compact historical snapshot...', max_entries=1)
 def load_data(path, modified):
-    df = pd.read_parquet(path)
-    df['invoice_date'] = pd.to_datetime(df['invoice_date'])
-    return df
+    # pandas>=2.1 and pyarrow>=15 are already listed in requirements.txt.
+    frame = pd.read_parquet(path, dtype_backend='pyarrow')
+    return normalize_data(frame)
+
 
 source = ROOT / 'data/processed/transactions.parquet'
-@st.cache_data(ttl=300, show_spinner='Reading PostgreSQL warehouse...')
+
+
+@st.cache_resource(ttl=300, max_entries=1, show_spinner='Reading PostgreSQL warehouse...')
 def load_warehouse():
     load_dotenv(ROOT / '.env')
     url = os.environ.get('DATABASE_URL')
@@ -446,16 +471,16 @@ def load_warehouse():
             raise ValueError('Database URL not configured') from None
     engine = create_engine(url, pool_pre_ping=True)
     try:
-        data = pd.read_sql("""SELECT f.invoice, f.invoice_date,
+        frame = pd.read_sql("""SELECT f.invoice, f.invoice_date,
             f.product_key AS stock_code, p.description,
             f.customer_key AS customer_id, f.country_key AS country,
             f.quantity, f.unit_price, f.line_amount, f.is_return, f.is_outlier
             FROM retail.fact_sales f JOIN retail.dim_product p
-            ON f.product_key = p.product_key""", engine)
-        data['invoice_date'] = pd.to_datetime(data.invoice_date)
-        return data
+            ON f.product_key = p.product_key""", engine, dtype_backend='pyarrow')
+        return normalize_data(frame)
     finally:
         engine.dispose()
+
 
 active = backend
 if backend == 'Local Parquet' and not source.exists():
@@ -473,28 +498,9 @@ if active != 'PostgreSQL':
     if not source.exists():
         st.error('No local dataset available. Check the database or run ETL.')
         st.stop()
-    df = load_data(source, source.stat().st_mtime)
+    df = load_data(source, source.stat().st_mtime_ns)
 if df.empty:
     st.warning('The selected data source contains no transactions.')
-    st.stop()
-@st.cache_data(show_spinner=False)
-def normalize_data(df):
-    df = df.copy()
-    for col in ['invoice', 'stock_code', 'description', 'country', 'customer_id']:
-        df[col] = df[col].astype('string').str.strip().replace('', pd.NA)
-    df['customer_id'] = df.customer_id.str.replace(r'\.0$', '', regex=True)
-    for col in ['quantity', 'unit_price', 'line_amount']:
-        df[col] = pd.to_numeric(df[col], errors='coerce')
-    if not pd.api.types.is_bool_dtype(df['is_return']):
-        df['is_return'] = df['is_return'].astype('string').str.strip().str.lower().isin(['true', '1', '1.0', 'yes', 't'])
-    else:
-        df['is_return'] = df['is_return'].fillna(False)
-    df = df.dropna(subset=['invoice_date','line_amount'])
-    return df
-
-df = normalize_data(df)
-if df.empty:
-    st.error('No valid transaction dates or amounts found.')
     st.stop()
 st.sidebar.caption('Active source: ' + active)
 
@@ -524,19 +530,26 @@ else:
 if len(dates) != 2:
     st.info('Select both dates.')
     st.stop()
-mask = (df.invoice_date >= pd.Timestamp(dates[0])) & (df.invoice_date < pd.Timestamp(dates[1])+pd.Timedelta(days=1))
-if countries:
-    mask &= df.country.isin(countries)
-data = df.loc[mask]
+# The default full-range view reuses the shared snapshot without copying 1M+ rows.
+if not countries and dates[0] == start and dates[1] == end:
+    data = df
+else:
+    mask = (df.invoice_date >= pd.Timestamp(dates[0])) & (
+        df.invoice_date < pd.Timestamp(dates[1]) + pd.Timedelta(days=1)
+    )
+    if countries:
+        mask &= df.country.isin(countries)
+    data = df.loc[mask]
 MODEL_PAGES = {'Segmentation','Churn risk','Forecast','Market basket','Customer value','Explainable AI'}
 if data.empty and page not in MODEL_PAGES and page not in {'Data workspace','About RetailIQ'}:
     st.warning('No transactions match these filters. Choose a wider period or different market.')
     st.stop()
-sales = data[~data.is_return]
-returns = data[data.is_return]
+# Never build full sales/returns DataFrame copies for every module.
+sales_mask = ~data.is_return
+return_count = int(data.is_return.sum())
 net = data.line_amount.sum()
-orders = sales.invoice.nunique()
-rate = len(returns)/len(data)*100 if len(data) else 0
+orders = data.loc[sales_mask, 'invoice'].nunique() if page == 'Overview' else 0
+rate = return_count / len(data) * 100 if len(data) else 0
 money = lambda x: f'£{x:,.2f}'
 
 def chart(fig, height=338):
@@ -591,9 +604,10 @@ def hero(title, subtitle):
     scope = 'Historical model scope · transaction filters not applied' if page in MODEL_PAGES else f'{dates[0]:%d %b %Y} – {dates[1]:%d %b %Y} · {len(countries) if countries else "All"} markets'
     st.markdown(f'<div class="page-meta"><span>{escape(scope)}</span><span>GBP · Historical data</span></div>', unsafe_allow_html=True)
 
-@st.cache_data(show_spinner='Training historical customer value model...')
-def value_model(data):
-    d=data.dropna(subset=['customer_id']).copy()
+# A fitted model is a shared read-only resource; don't hash/duplicate the 1M-row input.
+@st.cache_resource(show_spinner='Training historical customer value model...', max_entries=1)
+def value_model(_data, source_fingerprint):
+    d=_data.dropna(subset=['customer_id']).copy()
     d['customer_id']=d.customer_id.astype(str)
     end=d.invoice_date.max().normalize()+pd.Timedelta(days=1)
     names=['recency','frequency','monetary','units']
@@ -618,8 +632,11 @@ def value_model(data):
     values=current.copy(); values['predicted_value']=model.predict(current[names]); values=values.reset_index().sort_values('predicted_value',ascending=False)
     return model,scores,values,names,test[names].sample(min(150,len(test)),random_state=42)
 
-monthly = data.set_index('invoice_date').line_amount.resample('MS').sum().rename('revenue').reset_index()
-regional = data.groupby('country').line_amount.sum().rename('revenue').reset_index().sort_values('revenue', ascending=False)
+# Avoid unused 1M-row index/group-by operations on predictive-model pages.
+if page in {'Overview', 'Sales analytics'}:
+    monthly = data.set_index('invoice_date').line_amount.resample('MS').sum().rename('revenue').reset_index()
+if page in {'Overview', 'Sales analytics', 'Business insights'}:
+    regional = data.groupby('country').line_amount.sum().rename('revenue').reset_index().sort_values('revenue', ascending=False)
 def compact_number(value, prefix=''):
     if abs(value) >= 1_000_000:
         return f'{prefix}{value/1_000_000:,.2f}M'
@@ -673,7 +690,7 @@ if page == 'Overview':
     with a: kpi('Net revenue',compact_number(net,'£'),comparison,'£',accent,trends.revenue)
     with b: kpi('Purchase invoices',f'{orders:,}','Distinct non-return invoices','▤','#169a8a',trend_orders)
     with c: kpi('Known customers',f'{data.customer_id.nunique():,}','Unique identified customers','◎','#567bc2',trends.customers)
-    with d: kpi('Return line rate',f'{rate:.2f}%',f'{len(returns):,} return lines','↩','#be783d',100*trends.returned/trends.lines)
+    with d: kpi('Return line rate',f'{rate:.2f}%',f'{return_count:,} return lines','↩','#be783d',100*trends.returned/trends.lines)
     section('Performance & opportunities', 'Selected period · GBP')
     a,b=st.columns([1.85,1])
     with a:
@@ -686,7 +703,7 @@ if page == 'Overview':
         chart(fig, height=322)
     with b:
         market_share=regional.iloc[0].revenue/net if net>0 and not regional.empty else None
-        counts=sales.dropna(subset=['customer_id']).groupby('customer_id').invoice.nunique()
+        counts=data.loc[sales_mask & data.customer_id.notna(), ['customer_id', 'invoice']].groupby('customer_id').invoice.nunique()
         repeat=float(counts.gt(1).mean()) if len(counts) else None
         coverage=float(data.customer_id.notna().mean())
         def item(label, value, note, proportion):
@@ -705,7 +722,7 @@ if page == 'Overview':
     with b:
         st.button('Explore business insights →',key='launch_insights',use_container_width=True,on_click=navigate,args=('Business insights',))
     section('Operating metrics')
-    metrics=[('Gross sales',compact_number(sales.line_amount.sum(),'£'),'Non-return revenue'),('Return value',compact_number(abs(returns.line_amount.sum()),'£'),'Absolute return value'),('Revenue / invoice',money(net/orders) if orders else '—','Net revenue per purchase invoice'),('Markets',f'{data.country.nunique():,}',f'{data.stock_code.nunique():,} product codes')]
+    metrics=[('Gross sales',compact_number(data.loc[sales_mask, 'line_amount'].sum(),'£'),'Non-return revenue'),('Return value',compact_number(abs(data.loc[~sales_mask, 'line_amount'].sum()),'£'),'Absolute return value'),('Revenue / invoice',money(net/orders) if orders else '—','Net revenue per purchase invoice'),('Markets',f'{data.country.nunique():,}',f'{data.stock_code.nunique():,} product codes')]
     st.markdown('<div class="operating-strip">'+''.join(f'<div><small>{escape(label)}</small><b>{escape(value)}</b><em>{escape(note)}</em></div>' for label,value,note in metrics)+'</div>',unsafe_allow_html=True)
     section('Explore the business', 'Distribution and trading patterns')
     t1,t2,t3=st.tabs(['Leading markets','Transaction mix','Weekly trading'])
@@ -714,7 +731,7 @@ if page == 'Overview':
         fig=go.Figure(go.Bar(x=top.revenue,y=top.country,orientation='h',marker_color=accent,hovertemplate='%{y}<br>£%{x:,.2f}<extra></extra>'))
         fig.update_layout(title='Top markets by net revenue'); fig.update_xaxes(tickprefix='£',tickformat='~s'); chart(fig)
     with t2:
-        fig=go.Figure(go.Pie(labels=['Sales','Returns'],values=[len(sales),len(returns)],hole=.75,marker=dict(colors=['#159c92','#e49b65']),textinfo='none',hovertemplate='%{label}: %{value:,} (%{percent})<extra></extra>'))
+        fig=go.Figure(go.Pie(labels=['Sales','Returns'],values=[len(data)-return_count,return_count],hole=.75,marker=dict(colors=['#159c92','#e49b65']),textinfo='none',hovertemplate='%{label}: %{value:,} (%{percent})<extra></extra>'))
         fig.add_annotation(text=f'<b>{rate:.2f}%</b><br>returns',showarrow=False,font=dict(size=19,color=ink),x=.5,y=.5)
         fig.update_layout(title='Transaction mix',legend=dict(orientation='h',y=-.1,x=.5,xanchor='center')); chart(fig)
     with t3:
@@ -744,7 +761,14 @@ elif page == 'Products':
     hero('Product performance','Discover revenue leaders and inventory opportunities.')
     search=st.text_input('Search product names or codes')
     n=st.slider('Products to display',5,50,15)
-    products=data[data.stock_code.astype(str).str.match(r'^\d{5}[A-Za-z]*$')].groupby('stock_code').agg(description=('description','first'),revenue=('line_amount','sum'),net_units=('quantity','sum')).reset_index()
+    # Filter on compact Arrow strings; group only the four needed columns.
+    valid_codes = data.stock_code.str.match(r'^\d{5}[A-Za-z]*$', na=False)
+    products = (data.loc[valid_codes, ['stock_code', 'description', 'line_amount', 'quantity']]
+                .groupby('stock_code', sort=False)
+                .agg(description=('description', 'first'),
+                     revenue=('line_amount', 'sum'),
+                     net_units=('quantity', 'sum'))
+                .reset_index())
     if search:
         products=products[products.description.str.contains(search,case=False,regex=False,na=False) | products.stock_code.astype(str).str.contains(search,case=False,regex=False)]
     products=products.nlargest(n,'revenue')
@@ -752,7 +776,7 @@ elif page == 'Products':
     table(products,'products')
 elif page == 'Customers':
     hero('Customer intelligence','Understand purchasing patterns and customer value.')
-    counts=sales.dropna(subset=['customer_id']).groupby('customer_id').invoice.nunique()
+    counts=data.loc[sales_mask & data.customer_id.notna(), ['customer_id', 'invoice']].groupby('customer_id').invoice.nunique()
     st.metric('Repeat purchase rate',f'{(counts.gt(1).mean()*100 if len(counts) else 0):.2f}%')
     customers=data.dropna(subset=['customer_id']).groupby('customer_id').line_amount.sum().rename('spending').reset_index().sort_values('spending',ascending=False)
     customers.customer_id=customers.customer_id.astype(str)
@@ -820,7 +844,7 @@ elif page == 'Customer value':
     hero('Customer value prediction','Estimate next-90-day net spending using historical customer behavior.')
     st.caption('Global historical model; transaction filters do not apply. A 90-day value proxy, not full lifetime value.')
     try:
-        model, scores, values, features, sample = value_model(df)
+        model, scores, values, features, sample = value_model(df, id(df))
         a,b,c,d=st.columns(4)
         a.metric('Holdout MAE',money(scores[0])); b.metric('Holdout RMSE',money(scores[1])); c.metric('Median baseline MAE',money(scores[2])); d.metric('Scored customers',len(values))
         st.caption('Temporal holdout comparison. Current scores use the model refit on both completed target windows. No full-lifetime value or realized outcome is claimed.')
@@ -844,7 +868,7 @@ elif page == 'What-if simulator':
     a,b=st.columns(2)
     growth=a.slider('Gross sales change (%)',-50,100,10)
     improvement=b.slider('Return value reduction (%)',0,100,10)
-    gross=sales.line_amount.sum(); refunds=returns.line_amount.sum()
+    gross=data.loc[sales_mask, 'line_amount'].sum(); refunds=data.loc[~sales_mask, 'line_amount'].sum()
     scenario=gross*(1+growth/100)+refunds*(1-improvement/100)
     a.metric('Scenario net revenue',money(scenario),money(scenario-net)); b.metric('Baseline net revenue',money(net))
     chart(go.Figure(go.Bar(x=['Baseline','Scenario'],y=[net,scenario],marker_color=[accent,'#19b9a8'])))
@@ -853,7 +877,7 @@ elif page == 'Explainable AI':
     hero('Model explainability','SHAP explanations for the 90-day customer value model.')
     st.caption('Global historical model; filters do not apply. Explains model behavior, not causality.')
     try:
-        model, scores, values, features, sample = value_model(df)
+        model, scores, values, features, sample = value_model(df, id(df))
         import shap
         explanation=shap.TreeExplainer(model)(sample)
         importance=pd.DataFrame({'feature':features,'mean_abs_shap':np.abs(explanation.values).mean(axis=0)}).sort_values('mean_abs_shap')
