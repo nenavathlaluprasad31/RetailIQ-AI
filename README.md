@@ -113,7 +113,7 @@ RetailIQ-AI/
 └── README.md
 ```
 
-Local data, generated models and reports are excluded initially; review them before publishing a demo snapshot. Deployment and screenshots will be added after validation.
+Validated historical analytics snapshots and Power BI screenshots are included for portfolio demonstration. The application is deployed on Streamlit Community Cloud, with a public recruiter demo. Database credentials, private keys and local development files are excluded from version control.
 
 ## Dataset attribution
 
