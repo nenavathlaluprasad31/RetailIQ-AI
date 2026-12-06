@@ -13,3 +13,13 @@ reports/
 *.log
 *.db
 *.sqlite3
+# Private keys and certificates
+*.p8
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local dashboard backup files
+dashboard_luxe_backup.py
+dashboard_luxe_fixed.py
